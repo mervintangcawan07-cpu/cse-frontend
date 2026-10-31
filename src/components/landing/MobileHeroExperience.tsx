@@ -171,7 +171,7 @@ export default function MobileHeroExperience({
           {/* 🎛️ KNOB 1: DOWNWARD POSITIONING (Push down towards center) */}
           {/* - Mobile: `pt-16` or `pt-[10dvh]` */}
           {/* - Tablet (`md:`): `md:pt-24` or `md:pt-[12dvh]` */}
-          <div className="flex flex-col items-center text-center pt-30 md:pt-28 space-y-3 md:space-y-6">
+          <div className="flex flex-col items-center text-center pt-[clamp(5rem,11dvh,6rem)] md:pt-[clamp(5rem,9dvh,7rem)] space-y-4 md:space-y-6 [@media(max-height:700px)]:pt-8">
             
             {/* Brand Logo & Name */}
             <div className="flex items-center gap-2.5 md:gap-3.5">
@@ -192,18 +192,18 @@ export default function MobileHeroExperience({
             </div>
 
             {/* Motivational Pitch */}
-            <div className="space-y-1.5 md:space-y-3">
+            <div className="space-y-4 md:space-y-5">
               {/* 🎛️ KNOB 4: SCREEN 2 HEADLINE SIZE */}
               {/* - Mobile: fluid 32–44px */}
               {/* - Tablet (`md:`): fluid 76–84px */}
-              <h2 className="text-[clamp(2rem,8.5vw,2.75rem)] sm:text-[clamp(2.75rem,6vw,3.5rem)] md:text-[clamp(4.75rem,7.6vw,5.25rem)] font-black text-white tracking-tight leading-tight drop-shadow-md">
+              <h2 className="text-[clamp(1.875rem,8.6vw,2.75rem)] sm:text-[clamp(2.75rem,6.8vw,3.625rem)] md:text-[clamp(3.5rem,7vw,5.25rem)] font-black tracking-tight leading-[1.08] text-white drop-shadow-lg">
                 Your Path to a <br />
                 Brighter Future.
               </h2>
 
               {/* 🎛️ KNOB 5: SUBTITLE TEXT SIZE */}
               {/* - Mobile: 14px | sm: 16px | Tablet: fluid 30–32px */}
-              <p className="text-sm sm:text-base md:text-[clamp(1.875rem,3.3vw,2rem)] text-slate-300 font-semibold leading-relaxed max-w-xs md:max-w-md mx-auto drop-shadow-sm">
+              <p className="text-[clamp(1rem,4.5vw,1.375rem)] sm:text-[clamp(1.125rem,3.8vw,1.625rem)] md:text-[clamp(1.5rem,3.4vw,2rem)] font-semibold text-slate-200/90 max-w-xs md:max-w-lg mx-auto drop-shadow-md leading-snug">
                 CSE Reviewer &amp; Government Exam Preparation
               </p>
             </div>
@@ -216,7 +216,7 @@ export default function MobileHeroExperience({
       {/* ENLARGED MIDDLE BLOCK: Feature Badges                                     */}
       {/* ========================================================================= */}
       {/* 🎛️ WIDER BADGE CONTAINER: max-w-sm on mobile, md:max-w-lg on tablet */}
-      <div className="space-y-3 md:space-y-4 w-full max-w-sm md:max-w-lg mx-auto mt-auto mb-10 md:mb-12">
+      <div className="space-y-3 md:space-y-4 w-full max-w-sm md:max-w-lg mx-auto mt-auto pt-3 md:pt-0 mb-5 md:mb-12 [@media(max-height:700px)]:mb-4">
         {keyExamPills.map((pill) => (
           <div
             key={pill.label}
@@ -239,7 +239,7 @@ export default function MobileHeroExperience({
       {/* ENLARGED BOTTOM CONTROLS: Action Buttons                                  */}
       {/* ========================================================================= */}
       {/* 🎛️ WIDER BUTTON CONTAINER: max-w-sm on mobile, md:max-w-lg on tablet */}
-      <div className="space-y-3 md:space-y-4 w-full max-w-sm md:max-w-lg mx-auto pb-18 md:pb-25">
+      <div className="space-y-3 md:space-y-4 w-full max-w-sm md:max-w-lg mx-auto pb-4 md:pb-25 [@media(max-height:700px)]:pb-3">
         
         {/* 🎛️ PRIMARY BUTTON: Taller height (min-h-[54px] md:min-h-[64px]) + Larger Font (text-base md:text-xl) */}
         <Link
