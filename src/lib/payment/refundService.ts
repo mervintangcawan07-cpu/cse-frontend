@@ -581,17 +581,14 @@ export class RefundService {
           )::text AS lock_result
         `;
 
-        // 🔍 2. RE-FETCH AUTHORITATIVE TRANSACTION STATE
-        const currentTxn = await tx.transaction.findUnique({
+        // Resolve only the checkout lock identity before waiting for that lock.
+        // Financial relations read here could become stale while we wait.
+        const identity = await tx.transaction.findUnique({
           where: { id: transactionId },
-          include: {
-            user: true,
-            referralReward: true,
-            partnerCommission: { include: { partner: true } },
-          },
+          select: { checkoutSessionId: true },
         });
 
-        if (!currentTxn) {
+        if (!identity) {
           return {
             success: false,
             status: "TRANSACTION_NOT_RESOLVED" as const,
@@ -600,12 +597,25 @@ export class RefundService {
         }
 
         // 🔒 1b. ACQUIRE CHECKOUT-SESSION ADVISORY LOCK (Aligns with PaymentFinalizationService lock)
-        if (currentTxn.checkoutSessionId) {
+        if (identity.checkoutSessionId) {
           await tx.$queryRaw`
             SELECT pg_advisory_xact_lock(
-              hashtextextended(${currentTxn.checkoutSessionId}, 0)
+              hashtextextended(${identity.checkoutSessionId}, 0)
             )::text AS lock_result
           `;
+        }
+
+        // Authoritative financial state is loaded after both common locks.
+        const currentTxn = await tx.transaction.findUnique({
+          where: { id: transactionId },
+          include: {
+            user: true,
+            referralReward: true,
+            partnerCommission: { include: { partner: true } },
+          },
+        });
+        if (!currentTxn || currentTxn.checkoutSessionId !== identity.checkoutSessionId) {
+          throw new Error("REFUND_TRANSACTION_IDENTITY_CHANGED");
         }
 
         // 🛡️ 3. DURABLE REFUND-ID IDEMPOTENCY CHECK (First Before Mismatch Validations)
@@ -1095,7 +1105,7 @@ export class RefundService {
           cumulativeRefundedCentavos: newCumulativeRefundedCentavos,
         };
       },
-      { timeout: 25000, maxWait: 15000 }
+      { timeout: 25000, maxWait: 15000, isolationLevel: "ReadCommitted" }
     );
 
     return result;

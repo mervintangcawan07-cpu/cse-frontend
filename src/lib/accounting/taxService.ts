@@ -1,5 +1,6 @@
 // Relative Path: src/lib/accounting/taxService.ts
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@prisma/client";
 import { TaxCalculationBasis, TaxType, TaxStatus } from "./types";
 import { calculatePercentageShareCentavos, deterministicRound, sanitizePercentage } from "./money";
 import { LedgerService } from "./ledgerService";
@@ -45,9 +46,10 @@ export class TaxService {
     transactionId: string;
     customerPaymentCentavos: number;
     grossAmountCentavos: number;
-  }) {
+  }, client?: Prisma.TransactionClient) {
+    const db = client ?? prisma;
     const now = new Date();
-    const activeTaxes = await prisma.taxConfiguration.findMany({
+    const activeTaxes = await db.taxConfiguration.findMany({
       where: {
         status: "ACTIVE",
         effectiveDate: { lte: now },
@@ -60,6 +62,10 @@ export class TaxService {
     const createdRecords = [];
 
     for (const tax of activeTaxes) {
+      if (client && (!Number.isFinite(tax.rate) ||
+          (tax.rate <= 0 && tax.fixedAmountCentavos !== null && !Number.isFinite(tax.fixedAmountCentavos)))) {
+        throw new Error("Required tax configuration is invalid.");
+      }
       let taxableAmountCentavos = params.customerPaymentCentavos;
 
       if (tax.calculationBasis === "GROSS_SALE") {
@@ -74,7 +80,7 @@ export class TaxService {
       }
 
       if (taxAmountCentavos > 0) {
-        const record = await prisma.taxRecord.create({
+        const record = await db.taxRecord.create({
           data: {
             taxConfigId: tax.id,
             transactionId: params.transactionId,
@@ -96,7 +102,7 @@ export class TaxService {
           sourceEntity: "TaxRecord",
           sourceId: record.id,
           description: `Tax provision for ${tax.name} (${tax.rate}%) on Transaction ${params.transactionId}`,
-        });
+        }, client);
 
         createdRecords.push(record);
       }

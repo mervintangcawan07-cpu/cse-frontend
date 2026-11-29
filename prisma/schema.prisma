@@ -94,6 +94,7 @@ model User {
   // Messaging Relations
   directMessageParticipants DirectMessageParticipant[]
   sentDirectMessages        DirectMessage[]
+  directMessageSendReceipts DirectMessageSendReceipt[]
 
   // Study Room Relations
   hostedRooms      StudyRoom[]            @relation("HostedStudyRooms")
@@ -194,6 +195,7 @@ model Conversation {
 
   participants DirectMessageParticipant[]
   messages     DirectMessage[]
+  sendReceipts DirectMessageSendReceipt[]
 
   @@index([updatedAt(sort: Desc)])
 }
@@ -231,6 +233,25 @@ model DirectMessage {
   @@index([senderId])
   @@index([createdAt])
   @@index([replyToId])
+}
+
+model DirectMessageSendReceipt {
+  id             String   @id @default(cuid())
+  senderId       String
+  conversationId String
+  sendKey        String   @db.VarChar(36)
+  fingerprint    String   @db.VarChar(67)
+  // An accepted message ID survives individual message deletion. This is intentionally not a relation.
+  messageId      String?
+  createdAt      DateTime @default(now())
+  retainUntil    DateTime
+
+  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, conversationId, sendKey], map: "DirectMessageSendReceipt_scope_key")
+  @@index([conversationId])
+  @@index([retainUntil, id])
 }
 
 model StudyRoom {

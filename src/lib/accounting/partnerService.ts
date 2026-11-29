@@ -404,12 +404,12 @@ export class PartnerService {
   /**
    * Resolves an active partner by code or custom slug for student referrals.
    */
-  static async resolvePartnerByCodeOrSlug(codeOrSlug: string) {
+  static async resolvePartnerByCodeOrSlug(codeOrSlug: string, client?: Prisma.TransactionClient) {
     if (!codeOrSlug) return null;
     const clean = codeOrSlug.trim();
     const normalizedPT = this.normalizePartnerId(clean);
 
-    return prisma.partner.findFirst({
+    return (client ?? prisma).partner.findFirst({
       where: {
         OR: [
           { partnerId: { equals: normalizedPT, mode: "insensitive" } },
@@ -445,13 +445,14 @@ export class PartnerService {
     referredUserId: string;
     codeOrSlug: string;
     campaignSource?: string;
-  }): Promise<{ success: boolean; partnerId?: string; reason?: string }> {
-    const partner = await this.resolvePartnerByCodeOrSlug(params.codeOrSlug);
+  }, client?: Prisma.TransactionClient): Promise<{ success: boolean; partnerId?: string; reason?: string }> {
+    const db = client ?? prisma;
+    const partner = await this.resolvePartnerByCodeOrSlug(params.codeOrSlug, client);
     if (!partner) {
       return { success: false, reason: "Partner not found or inactive" };
     }
 
-    const existing = await prisma.partnerAttribution.findUnique({
+    const existing = await db.partnerAttribution.findUnique({
       where: { referredUserId: params.referredUserId },
     });
     if (existing) {
@@ -461,7 +462,7 @@ export class PartnerService {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 30); // 30-day attribution window
 
-    await prisma.partnerAttribution.create({
+    await db.partnerAttribution.create({
       data: {
         referredUserId: params.referredUserId,
         partnerId: partner.id,
@@ -970,23 +971,42 @@ export class PartnerService {
     customerPaymentCentavos: number;
     grossAmountCentavos?: number;
     campaignSource?: string;
+  }, context?: {
+    tx: Prisma.TransactionClient;
+    deferNotification: (notice: () => Promise<void>) => void;
+    strictFinancial: true;
+    lockedPartnerId: string | null;
   }) {
-    const attribution = await prisma.partnerAttribution.findUnique({
+    const db = context?.tx ?? prisma;
+    const attribution = await db.partnerAttribution.findUnique({
       where: { referredUserId: params.userId },
       include: { partner: true },
     });
+
+    if (context && (attribution?.partnerId ?? null) !== context.lockedPartnerId) {
+      throw new Error("PAYMENT_PARTNER_LOCK_IDENTITY_CHANGED");
+    }
 
     if (!attribution || attribution.partner.status !== "ACTIVE") {
       return null;
     }
 
     // Check if commission already exists (idempotency check)
-    const existing = await prisma.partnerCommission.findUnique({
+    const existing = await db.partnerCommission.findUnique({
       where: { transactionId: params.transactionId },
     });
     if (existing) return existing;
 
     const partner = attribution.partner;
+    if (context) {
+      const fixedModel = partner.commissionModel === "FIXED_PER_PURCHASE" ||
+        partner.commissionModel === "FIXED_PER_REFERRAL";
+      if (fixedModel
+        ? partner.fixedCommissionCentavos != null && !Number.isFinite(partner.fixedCommissionCentavos)
+        : !Number.isFinite(partner.commissionRate)) {
+        throw new Error("PARTNER_FINANCIAL_CONFIG_INVALID");
+      }
+    }
     const calc = this.calculateCommission({
       customerPaymentCentavos: params.customerPaymentCentavos,
       grossAmountCentavos: params.grossAmountCentavos || params.customerPaymentCentavos,
@@ -1002,7 +1022,7 @@ export class PartnerService {
 
     const effectiveSource = params.campaignSource || attribution.campaignSource || "direct";
 
-    const commission = await prisma.partnerCommission.create({
+    const commission = await db.partnerCommission.create({
       data: {
         partnerId: partner.id,
         transactionId: params.transactionId,
@@ -1023,26 +1043,36 @@ export class PartnerService {
       commissionId: commission.id,
       partnerId: partner.id,
       amountCentavos: calc.commissionAmountCentavos,
-    });
+    }, context?.tx);
 
     // Fire real-time commission alert email (non-blocking)
-    if (partner.contactEmail) {
-      const txn = await prisma.transaction.findUnique({
-        where: { id: params.transactionId },
-        select: { planType: true },
-      }).catch(() => null);
-
-      sendPartnerCommissionAlertEmail({
-        toEmail: partner.contactEmail,
-        partnerName: partner.name,
-        commissionPesos: formatCentavosToPesos(calc.commissionAmountCentavos),
-        purchasePesos: formatCentavosToPesos(params.customerPaymentCentavos),
-        planType: txn?.planType || "Premium",
-        campaignSource: effectiveSource,
-        dashboardUrl: `${getSiteUrl()}/partner-portal/dashboard`,
-      }).catch((err) =>
-        console.error("[PARTNER_COMMISSION_EMAIL_ERROR]", err)
-      );
+    const contactEmail = partner.contactEmail;
+    if (contactEmail) {
+      // Optional notice metadata is read after commit, never through a closed tx.
+      const buildAlert = async () => {
+        const txn = await prisma.transaction.findUnique({
+          where: { id: params.transactionId },
+          select: { planType: true },
+        }).catch(() => null);
+        return {
+          toEmail: contactEmail,
+          partnerName: partner.name,
+          commissionPesos: formatCentavosToPesos(calc.commissionAmountCentavos),
+          purchasePesos: formatCentavosToPesos(params.customerPaymentCentavos),
+          planType: txn?.planType || "Premium",
+          campaignSource: effectiveSource,
+          dashboardUrl: `${getSiteUrl()}/partner-portal/dashboard`,
+        };
+      };
+      if (context) {
+        context.deferNotification(async () => {
+          await sendPartnerCommissionAlertEmail(await buildAlert());
+        });
+      } else {
+        sendPartnerCommissionAlertEmail(await buildAlert()).catch((err) =>
+          console.error("[PARTNER_COMMISSION_EMAIL_ERROR]", err)
+        );
+      }
     }
 
     return commission;
