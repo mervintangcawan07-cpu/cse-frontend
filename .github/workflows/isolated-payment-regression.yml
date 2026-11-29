@@ -1,0 +1,115 @@
+name: Isolated Payment Regression (synthetic only)
+
+on:
+  push:
+    branches: [qa/payment-regression-1598799]
+
+permissions:
+  contents: read
+
+jobs:
+  payment-synthetic:
+    name: Reconstruct verified historical fixtures and test both payment runners
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify candidate and reconstruct exact fixture bytes from Git history
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 1598799760921fccfba14dd33b70c790dedcb7ce
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/isolated-payment-regression.yml
+          git merge-base --is-ancestor cd60ad77f57645f48dca5cda0a865bd1e1b9727e HEAD
+          python3 - <<'PY'
+          import hashlib, pathlib, subprocess
+          root = pathlib.Path("qa-audit-reports/20261104-p1-payment-remediation")
+          base = "cd60ad77f57645f48dca5cda0a865bd1e1b9727e"
+          atomic = "atomic-writer-20261104/evidence/"
+          evidence = "evidence/"
+          fixtures = [
+              (atomic+"baseline-paymentFinalizationService.ts.txt", "src/lib/payment/paymentFinalizationService.ts", "b7690e288c08d726a5681e550a8b23ae2fc357dbfb5be44db45b853988b0ebe1"),
+              (atomic+"baseline-ledgerService.ts.txt", "src/lib/accounting/ledgerService.ts", "3bff42d92f8985c6f92d3fd080e2dac662ab69069d62205076d232083bc41740"),
+              (atomic+"baseline-referralService.ts.txt", "src/lib/referral/referralService.ts", "7ae7542cece6330543034cc91ac728d6b0f5e7513d4d61b731f5c927dd18d87e"),
+              (atomic+"baseline-partnerService.ts.txt", "src/lib/accounting/partnerService.ts", "04f12853db3c61a5c5e329fc3b96eabc30f1f0c298c656af34b613d70faac92d"),
+              (atomic+"baseline-taxService.ts.txt", "src/lib/accounting/taxService.ts", "eab14316c9e6cb1abe55ec2e54bc61d2ff347cfcee6f46dd3546726b6194b8ba"),
+              (evidence+"test-baseline-legacy-finalizer.ts.txt", "src/lib/payment/paymentFinalizationService.ts", "445e08c0d6f05ed18e26830cc177b0c3c889f44527aea7c963cba58c4a3db7b4"),
+              (evidence+"test-baseline-coordinator.ts.txt", "src/lib/payment/paymentFinalizationCoordinator.ts", "2ba261d7eecf743ec6ec1cdc2cf05da6f4cf38a3fe4a30dd519e9894181bb91e"),
+              (evidence+"test-baseline-refund.ts.txt", "src/lib/payment/refundService.ts", "17848f3f81cde713636bed990e655c4409819854dd78d8a7be87709c921172b5"),
+              (evidence+"test-baseline-tax.ts.txt", "src/lib/accounting/idempotentTaxProvisionService.ts", "a63e15fa1e2ae04f0a231f9a85f3f5acddc0826c999576092abf663d403326da"),
+          ]
+          assert len(fixtures) == 9
+          for name, source, expected in fixtures:
+              original = subprocess.check_output(["git", "show", base+":"+source])
+              lf = original.replace(b"\r\n", b"\n")
+              variants = [original, lf, lf.replace(b"\n", b"\r\n")]
+              match = next((b for b in variants if hashlib.sha256(b).hexdigest() == expected), None)
+              if match is None:
+                  raise SystemExit("BLOCKED: historical fixture digest mismatch: "+name)
+              dest = root / name
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              with dest.open("xb") as handle:
+                  handle.write(match)
+              assert hashlib.sha256(dest.read_bytes()).hexdigest() == expected
+              print("FIXTURE PASS", name, expected)
+          print("FIXTURES VERIFIED: 9/9")
+          PY
+          git diff --exit-code
+      - name: Prepare pinned dependency tree in disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull node:24-bookworm
+          image="$(docker image inspect --format '{{.Id}}' node:24-bookworm)"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"
+          echo "CI_NODE_IMAGE=$image" >> "$GITHUB_ENV"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src" -w /src "$image" \
+            npm ci --ignore-scripts --no-audit --no-fund
+          git diff --exit-code
+      - name: Run unmodified payment suites with no network or credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$(mktemp -d "$RUNNER_TEMP/gsx-payment.XXXXXX")"
+          overall=0
+          for suite in test-p1-payment-atomic-regression test-p1-payment-finalization-regression; do
+            echo "=== $suite ==="
+            rc=0
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --user "$(id -u):$(id -g)" -e HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+              --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" -w /src "$CI_NODE_IMAGE" \
+              sh -ec 'node -e "const fs=require(\"node:fs\");let denied=false;try{let f=fs.openSync(\"package.json\",\"r+\");fs.closeSync(f)}catch(e){if(e.code!==\"EROFS\"&&e.code!==\"EACCES\")throw e;denied=true}if(!denied)throw Error(\"source writable\")"; node "$1"' sh "src/scripts/$suite.mjs" \
+              >"$evidence/$suite.json" 2>"$evidence/$suite.stderr" || rc=$?
+            echo "Runner exit status: $rc"
+            if ! python3 - "$evidence/$suite.json" "$rc" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          try:
+              report = json.loads(p.read_text())
+          except Exception:
+              raise SystemExit("BLOCKED: runner did not produce a valid JSON report")
+          cases = report.get("cases", [])
+          counts = report.get("resultCounts", {"PASS":report.get("pass"), "FAIL":report.get("fail")})
+          print(json.dumps({"kind":report.get("kind"),"counts":counts,"assertions":report.get("assertions"),"databaseConnections":report.get("databaseConnections"),"providerCalls":report.get("providerCalls"),"environmentValuesRead":report.get("environmentValuesRead"),"sourceHashes":report.get("sourceHashes"),"baselineHashes":report.get("baselineHashes",report.get("baselineSourceHashes"))},indent=2))
+          for case in cases:
+              print(case.get("spec",case.get("id","")),case.get("status",case.get("result","UNKNOWN")),case.get("name",case.get("variant","")))
+          if not cases or counts.get("FAIL") != 0 or counts.get("PASS") != len(cases) or not report.get("assertions") or int(sys.argv[2]):
+              raise SystemExit("FAIL or BLOCKED: payment regression incomplete or unsuccessful")
+          if report.get("databaseConnections") != 0 or report.get("providerCalls") != 0 or report.get("environmentValuesRead") is not False:
+              raise SystemExit("Unexpected execution scope")
+          PY
+            then
+              overall=1
+              echo "Suite failed or was blocked. No raw diagnostic payload published."
+              # Report only the error class and fixed source stack lines for missing evidence.
+              if [ ! -s "$evidence/$suite.json" ]; then
+                grep -E '^(Error:|TypeError:|ReferenceError:|SyntaxError:|    at file:///src/src/scripts/)' "$evidence/$suite.stderr" | head -n 12 || true
+              fi
+            fi
+          done
+          echo "Financial Level L only: simulated dependencies, not PostgreSQL, provider or production acceptance."
+          exit "$overall"
