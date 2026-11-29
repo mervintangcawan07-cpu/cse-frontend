@@ -50,11 +50,19 @@ function isReply(value: unknown): value is Reply {
 }
 
 function isChatMessage(value: unknown): value is ChatMessage {
-  if (!isRecord(value) || !isReply(value)) return false;
-  return (typeof value.senderName === "string" || value.senderName === null) &&
-    (value.state === "SENT" || value.state === "DELIVERED" || value.state === "READ") &&
-    typeof value.createdAt === "string" && Number.isFinite(Date.parse(value.createdAt)) &&
-    (value.replyTo === null || isReply(value.replyTo));
+  if (!isRecord(value)) return false;
+
+  return (
+    (typeof value.senderName === "string" ||
+      value.senderName === null) &&
+    (value.state === "SENT" ||
+      value.state === "DELIVERED" ||
+      value.state === "READ") &&
+    typeof value.createdAt === "string" &&
+    Number.isFinite(Date.parse(value.createdAt)) &&
+    (value.replyTo === null || isReply(value.replyTo)) &&
+    isReply(value)
+  );
 }
 
 function insideRetryWindow(startedAt: number) {
