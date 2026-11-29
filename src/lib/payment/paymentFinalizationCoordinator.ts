@@ -870,6 +870,79 @@ async function validateRefundState(
   }
 }
 
+async function validatePersistedTaxResult(
+  tx: Prisma.TransactionClient,
+  parent: LoadedFinalization,
+  effect: PaymentFinalizationEffect,
+  result: ExecuteTaxProvisionEffectResult
+): Promise<void> {
+  // A runnable tax group has a PENDING immutable intent. An executor's no-op
+  // response is not evidence that this financial obligation was fulfilled.
+  const intent = requireRecord(
+    effect.intent,
+    "INVALID_IMMUTABLE_INTENT",
+    "Tax intent is invalid."
+  );
+  if (intent.status !== "PENDING" || result.outcome === "NOT_APPLICABLE") {
+    fail("INVALID_IMMUTABLE_INTENT", "Applicable tax has no financial result.");
+  }
+  const expectedTax = requirePositiveCentavos(
+    intent.taxAmountCentavos, "Applicable tax amount is invalid."
+  );
+  const record = await tx.taxRecord.findUnique({
+    where: { finalizationEffectId: effect.id },
+  });
+  const expectedRate = typeof intent.taxRateBasisPoints === "number"
+    ? intent.taxRateBasisPoints / 100
+    : intent.taxRateBasisPoints === null ? 0 : Number.NaN;
+  if (
+    !record ||
+    record.id !== result.taxRecord.id ||
+    record.finalizationEffectId !== effect.id ||
+    record.transactionId !== parent.transactionId ||
+    record.taxConfigId !== effect.taxConfigId ||
+    record.taxConfigId !== intent.taxConfigId ||
+    record.taxableAmountCentavos !== intent.taxableAmountCentavos ||
+    record.taxAmountCentavos !== expectedTax ||
+    record.calculationBasis !== intent.calculationBasis ||
+    record.appliedRate !== expectedRate ||
+    record.partnerPayoutId !== null || record.referralPayoutId !== null ||
+    !["PROVISIONED", "ACCRUED", "PAID"].includes(record.status) ||
+    record.effectiveDate.getTime() !== parent.verifiedAt.getTime()
+  ) {
+    fail("INVALID_IMMUTABLE_INTENT", "Persisted tax record does not match its intent.");
+  }
+  const entries = await tx.financialLedgerEntry.findMany({
+    where: {
+      OR: [
+        { operationKey: effect.operationKey },
+        { finalizationEffectId: effect.id },
+      ],
+    },
+  });
+  const debit = entries.find((entry) => entry.entryType === "DEBIT");
+  const credit = entries.find((entry) => entry.entryType === "CREDIT");
+  if (
+    entries.length !== 2 || !debit || !credit || debit.id === credit.id ||
+    debit.id !== result.debitEntry.id || credit.id !== result.creditEntry.id ||
+    debit.accountCategory !== intent.debitCategory ||
+    credit.accountCategory !== intent.creditCategory ||
+    entries.some((entry) =>
+      entry.transactionId !== parent.transactionId ||
+      entry.finalizationEffectId !== effect.id ||
+      entry.operationKey !== effect.operationKey ||
+      entry.transactionType !== "TAX_PROVISION" ||
+      entry.currency !== SUPPORTED_CURRENCY ||
+      entry.amountCentavos !== record.taxAmountCentavos ||
+      entry.sourceEntity !== "TaxRecord" || entry.sourceId !== record.id ||
+      entry.periodId !== null || entry.createdBy !== null ||
+      entry.effectiveDate.getTime() !== parent.verifiedAt.getTime()
+    )
+  ) {
+    fail("INVALID_IMMUTABLE_INTENT", "Persisted tax liability pair is incomplete or inconsistent.");
+  }
+}
+
 function isRunnable(effect: PaymentFinalizationEffect, now: Date): boolean {
   return (
     effect.status === "PENDING" ||
@@ -1586,13 +1659,17 @@ class PaymentFinalizationCoordinatorEngine implements CoordinatorRuntime {
             tx,
           });
           break;
-        case "TAX":
-          await this.dependencies.executeTax({
+        case "TAX": {
+          const taxResult = await this.dependencies.executeTax({
             transactionId,
             taxEffectId: group.effectIds[0],
             tx,
           });
+          await validatePersistedTaxResult(
+            tx, parent, effectById(parent, group.effectIds[0]), taxResult
+          );
           break;
+        }
         case "RECONCILIATION":
           reconciliationResult = await this.dependencies.executeReconciliation({
             transactionId,
@@ -2086,6 +2163,7 @@ const defaultDependencies: PaymentFinalizationCoordinatorTestDependencies = {
     operation: (tx: Prisma.TransactionClient) => Promise<T>
   ): Promise<T> =>
     prisma.$transaction(operation, {
+      isolationLevel: "ReadCommitted",
       timeout: TRANSACTION_TIMEOUT_MS,
       maxWait: TRANSACTION_MAX_WAIT_MS,
     }),

@@ -121,7 +121,7 @@ export class LedgerService {
     amountCentavos: number;
     userId: string;
     planType: string;
-  }) {
+  }, client?: Prisma.TransactionClient) {
     return this.postBalancedDoubleEntry({
       transactionId: params.transactionId,
       transactionType: "PAYMENT_RECEIVED",
@@ -131,7 +131,7 @@ export class LedgerService {
       sourceEntity: "Transaction",
       sourceId: params.transactionId,
       description: `Payment received for ${params.planType} subscription (User ${params.userId})`,
-    });
+    }, client);
   }
 
   /**
@@ -193,7 +193,7 @@ export class LedgerService {
     commissionId: string;
     partnerId: string;
     amountCentavos: number;
-  }) {
+  }, client?: Prisma.TransactionClient) {
     return this.postBalancedDoubleEntry({
       transactionId: params.transactionId,
       transactionType: "PARTNER_COMMISSION",
@@ -203,7 +203,7 @@ export class LedgerService {
       sourceEntity: "PartnerCommission",
       sourceId: params.commissionId,
       description: `Partner commission liability for Partner ${params.partnerId}`,
-    });
+    }, client);
   }
 
   /**

@@ -30,9 +30,9 @@ export class ReferralService {
    * 1. GET SYSTEM CONFIGURATION
    * Fetches latest configuration from DB with fallback to defaults.
    */
-  public static async getProgramConfig(): Promise<ReferralProgramConfig> {
+  public static async getProgramConfig(client?: Prisma.TransactionClient): Promise<ReferralProgramConfig> {
     try {
-      const settings = await prisma.referralProgramSetting.findMany();
+      const settings = await (client ?? prisma).referralProgramSetting.findMany();
       const settingsMap = new Map(settings.map((s) => [s.key, s.value]));
 
       const programEnabled = settingsMap.has(REFERRAL_SETTING_KEYS.PROGRAM_ENABLED)
@@ -41,6 +41,30 @@ export class ReferralService {
 
       const rewardType = (settingsMap.get(REFERRAL_SETTING_KEYS.REWARD_TYPE) ||
         DEFAULT_REFERRAL_CONFIG.rewardType) as ReferralRewardType;
+
+      if (client) {
+        const rawEnabled = settingsMap.get(REFERRAL_SETTING_KEYS.PROGRAM_ENABLED);
+        if (rawEnabled !== undefined && rawEnabled !== "true" && rawEnabled !== "false") {
+          throw new Error("REFERRAL_FINANCIAL_CONFIG_INVALID");
+        }
+        if (programEnabled) {
+          const rawType = settingsMap.get(REFERRAL_SETTING_KEYS.REWARD_TYPE);
+          if (rawType !== undefined && rawType !== "PERCENTAGE" && rawType !== "FIXED_AMOUNT") {
+            throw new Error("REFERRAL_FINANCIAL_CONFIG_INVALID");
+          }
+          const requiredNumericKeys = [
+            REFERRAL_SETTING_KEYS.HOLDING_PERIOD_DAYS,
+            rewardType === "PERCENTAGE" ? REFERRAL_SETTING_KEYS.REWARD_PERCENTAGE
+              : REFERRAL_SETTING_KEYS.FIXED_REWARD_AMOUNT_CENTAVOS,
+          ];
+          for (const key of requiredNumericKeys) {
+            const raw = settingsMap.get(key);
+            if (raw !== undefined && (!raw.trim() || !Number.isFinite(Number(raw)))) {
+              throw new Error("REFERRAL_FINANCIAL_CONFIG_INVALID");
+            }
+          }
+        }
+      }
 
       const rawPercentage = settingsMap.get(REFERRAL_SETTING_KEYS.REWARD_PERCENTAGE);
       const rewardPercentage = rawPercentage
@@ -98,6 +122,7 @@ export class ReferralService {
         leaderboardEnabled,
       };
     } catch (error) {
+      if (client) throw error;
       console.error("[ReferralService.getProgramConfig] Error:", error);
       return DEFAULT_REFERRAL_CONFIG;
     }
@@ -403,21 +428,31 @@ export class ReferralService {
     transactionId: string;
     purchaseAmountCentavos: number;
     planType?: string;
+  }, context?: {
+    tx: Prisma.TransactionClient;
+    deferNotification: (notice: () => Promise<void>) => void;
+    strictFinancial: true;
+    lockedInviterId: string | null;
   }): Promise<{ qualified: boolean; rewardAmountCentavos?: number; reason?: string }> {
     const { userId, transactionId, purchaseAmountCentavos } = params;
+    const db = context?.tx ?? prisma;
 
     if (purchaseAmountCentavos <= 0) {
       return { qualified: false, reason: "Non-positive purchase amount" };
     }
 
     // 1. Check if user has an active referral relationship
-    const referral = await prisma.referral.findUnique({
+    const referral = await db.referral.findUnique({
       where: { referredUserId: userId },
       include: {
         inviter: { select: { id: true, name: true, email: true, isBanned: true } },
         reward: true,
       },
     });
+
+    if (context && (referral?.inviterId ?? null) !== context.lockedInviterId) {
+      throw new Error("PAYMENT_REFERRAL_LOCK_IDENTITY_CHANGED");
+    }
 
     if (!referral) {
       return { qualified: false, reason: "No referral attribution for user" };
@@ -433,7 +468,7 @@ export class ReferralService {
     }
 
     // 3. Ensure transaction uniqueness
-    const existingRewardForTxn = await prisma.referralReward.findUnique({
+    const existingRewardForTxn = await db.referralReward.findUnique({
       where: { transactionId },
     });
 
@@ -446,12 +481,12 @@ export class ReferralService {
     }
 
     // 4. Load effective system config
-    const config = await this.getProgramConfig();
+    const config = await this.getProgramConfig(context?.tx);
 
     // 🚨 PROGRAM ACTIVE CHECK:
     // If program is disabled, mark referral but do not accrue financial rewards
     if (!config.programEnabled) {
-      await prisma.referral.update({
+      await db.referral.update({
         where: { id: referral.id },
         data: {
           status: "QUALIFIED",
@@ -482,7 +517,7 @@ export class ReferralService {
 
     // 7. Atomic DB ledger update
     try {
-      const rewardRecord = await prisma.$transaction(async (tx) => {
+      const persistReward = async (tx: Prisma.TransactionClient) => {
         // Update Referral status to QUALIFIED / REWARD_PENDING
         await tx.referral.update({
           where: { id: referral.id },
@@ -539,22 +574,30 @@ export class ReferralService {
         });
 
         return reward;
-      });
+      };
+      const rewardRecord = context
+        ? await persistReward(context.tx)
+        : await prisma.$transaction(persistReward);
 
       // Send In-App Notification to Inviter
       const rewardFormatted = formatCentavosToPesos(calculation.rewardAmountCentavos);
-      await createNotification({
-        userId: referral.inviterId,
-        title: "🎉 Referral Reward Earned!",
-        message: `Your referral upgraded to PRO! You earned a ${rewardFormatted} reward (${calculation.effectiveRate}% of qualifying purchase). It will become available for payout in ${config.holdingPeriodDays} days.`,
-        type: "INFO",
-      });
+      const notify = async () => {
+        await createNotification({
+          userId: referral.inviterId,
+          title: "🎉 Referral Reward Earned!",
+          message: `Your referral upgraded to PRO! You earned a ${rewardFormatted} reward (${calculation.effectiveRate}% of qualifying purchase). It will become available for payout in ${config.holdingPeriodDays} days.`,
+          type: "INFO",
+        });
+      };
+      if (context) context.deferNotification(notify);
+      else await notify();
 
       return {
         qualified: true,
         rewardAmountCentavos: rewardRecord.rewardAmountCentavos,
       };
     } catch (error: any) {
+      if (context) throw error;
       console.error("[ReferralService.qualifyReferralPayment] Error:", error);
       return { qualified: false, reason: "Transaction failed while creating reward ledger entry" };
     }

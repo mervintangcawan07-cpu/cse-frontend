@@ -112,6 +112,11 @@ function sanitizeErrorMessage(error: unknown): string {
   return raw.replace(/\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[DATABASE_URL_REDACTED]").slice(0, 400);
 }
 
+const MAX_POSTGRES_INTEGER = 2_147_483_647;
+const MAX_IDENTITY_RESOLUTION_ATTEMPTS = 3;
+
+class IngestionIdentityChangedError extends Error {}
+
 export class PaymentFinalizationIngestionService {
   private readonly prisma: PrismaClient;
   private readonly coordinator?: IPaymentCoordinatorRunner;
@@ -134,6 +139,13 @@ export class PaymentFinalizationIngestionService {
    * Main entry point for durable payment ingestion.
    */
   async ingestVerifiedPayment(input: IngestVerifiedPaymentInput): Promise<IngestVerifiedPaymentResult> {
+    return this.ingestWithIdentityResolution(input, 0);
+  }
+
+  private async ingestWithIdentityResolution(
+    input: IngestVerifiedPaymentInput,
+    identityAttempt: number
+  ): Promise<IngestVerifiedPaymentResult> {
     const {
       userId,
       checkoutSessionId,
@@ -202,19 +214,19 @@ export class PaymentFinalizationIngestionService {
       };
     }
 
-    // Representability check (Correction #1: fail closed on fractional pesos)
+    // Canonical centavos must fit the existing PostgreSQL Int columns.
     if (
       typeof purchaseAmountCentavos !== "number" ||
       !Number.isFinite(purchaseAmountCentavos) ||
       !Number.isSafeInteger(purchaseAmountCentavos) ||
       purchaseAmountCentavos <= 0 ||
-      purchaseAmountCentavos % 100 !== 0
+      purchaseAmountCentavos > MAX_POSTGRES_INTEGER
     ) {
       return {
         outcome: "INVARIANT_CONFLICT",
         durableCommitted: false,
         conflictCode: "AMOUNT_UNIT_UNREPRESENTABLE",
-        conflictMessage: `purchaseAmountCentavos (${purchaseAmountCentavos}) must be a positive safe integer divisible by 100 to be exactly representable in legacy Transaction.amount`,
+        conflictMessage: "purchaseAmountCentavos must be a positive integer within PostgreSQL Int bounds",
       };
     }
 
@@ -235,13 +247,14 @@ export class PaymentFinalizationIngestionService {
         typeof feeAmountCentavos !== "number" ||
         !Number.isFinite(feeAmountCentavos) ||
         !Number.isSafeInteger(feeAmountCentavos) ||
-        feeAmountCentavos < 0
+        feeAmountCentavos < 0 ||
+        feeAmountCentavos > MAX_POSTGRES_INTEGER
       ) {
         return {
           outcome: "INVARIANT_CONFLICT",
           durableCommitted: false,
           conflictCode: "FEE_KNOWLEDGE_KNOWN_INVALID_AMOUNT",
-          conflictMessage: "feeAmountCentavos must be a non-negative safe integer when feeKnowledge is KNOWN",
+          conflictMessage: "feeAmountCentavos must be a non-negative integer within PostgreSQL Int bounds when feeKnowledge is KNOWN",
         };
       }
     } else {
@@ -284,10 +297,24 @@ export class PaymentFinalizationIngestionService {
       fastPathEligible?: boolean;
     };
 
+    // This read is an identity hint only. All authoritative state is reloaded
+    // after root then checkout locks, matching refund/coordinator ordering.
+    const identityHint = await this.prisma.transaction.findUnique({
+      where: { checkoutSessionId },
+      select: { id: true },
+    });
+    const transactionRootId = identityHint?.id ??
+      `txn_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
     try {
       txResult = await this.prisma.$transaction(
         async (tx) => {
-          // 🔒 1. Checkout Session advisory lock (Level 0)
+          await tx.$queryRaw`
+            SELECT pg_advisory_xact_lock(
+              hashtextextended(${transactionRootId}, 0)
+            )::text AS lock_result
+          `;
+
+          // Never acquire a discovered winner's root while holding checkout.
           await tx.$queryRaw`
             SELECT pg_advisory_xact_lock(
               hashtextextended(${checkoutSessionId}, 0)
@@ -298,6 +325,11 @@ export class PaymentFinalizationIngestionService {
           const existingTxn = await tx.transaction.findUnique({
             where: { checkoutSessionId },
           });
+
+          if ((existingTxn && existingTxn.id !== transactionRootId) ||
+              (identityHint && !existingTxn)) {
+            throw new IngestionIdentityChangedError();
+          }
 
           const existingPfin = await tx.paymentFinalization.findUnique({
             where: { checkoutSessionId },
@@ -373,6 +405,34 @@ export class PaymentFinalizationIngestionService {
               };
             }
 
+            // COMPLETE or PAID alone cannot override later refund evidence.
+            if (existingTxn.status !== "PAID") {
+              return {
+                outcome: "INVARIANT_CONFLICT" as const,
+                durableCommitted: false,
+                transactionId: existingTxn.id,
+                finalizationId: existingPfin.id,
+                conflictCode: "EXISTING_NON_PAID_TRANSACTION",
+                conflictMessage: "Existing durable transaction is not PAID",
+              };
+            }
+            const reversalCount = await tx.financialLedgerEntry.count({
+              where: {
+                transactionId: existingTxn.id,
+                transactionType: { in: ["REFUND_REVERSAL", "CHARGEBACK_REVERSAL"] },
+              },
+            });
+            if (reversalCount > 0) {
+              return {
+                outcome: "INVARIANT_CONFLICT" as const,
+                durableCommitted: false,
+                transactionId: existingTxn.id,
+                finalizationId: existingPfin.id,
+                conflictCode: "REFUND_CONFLICT",
+                conflictMessage: "Authoritative refund or chargeback evidence conflicts with finalization",
+              };
+            }
+
             // Fee check on replay (Correction #4 / Spec: Unknown fee replay rule)
             let feeEnrichmentRequired = false;
             if (existingPfin.feeKnowledge === "KNOWN" && feeKnowledge === "KNOWN") {
@@ -402,7 +462,8 @@ export class PaymentFinalizationIngestionService {
               finalizationId: existingPfin.id,
               paidUntil: currentUser?.paidUntil ?? null,
               feeEnrichmentRequired,
-              fastPathEligible: existingPfin.status !== "COMPLETE",
+              fastPathEligible: existingPfin.status !== "COMPLETE" &&
+                existingPfin.status !== "MANUAL_REVIEW",
             };
           }
 
@@ -474,16 +535,17 @@ export class PaymentFinalizationIngestionService {
           }
 
           // 📝 Create canonical Transaction with status PAID and createdAt = verifiedAtDate
-          const transactionId = `txn_${Date.now().toString(36)}_${randomBytes(6).toString("hex")}`;
-          const amountPesos = purchaseAmountCentavos / 100;
+          // Preserve the legacy display projection; financial effects and
+          // canonical persisted amounts continue to use exact centavos.
+          const amountPesos = Math.round(purchaseAmountCentavos / 100);
           const fee = feeKnowledge === "KNOWN" ? feeAmountCentavos ?? 0 : null;
 
           const createdTxn = await tx.transaction.create({
             data: {
-              id: transactionId,
+              id: transactionRootId,
               userId,
               checkoutSessionId,
-              paymentIntentId: paymentIntentId ?? `pi_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`,
+              paymentIntentId: paymentIntentId ?? null,
               amount: amountPesos,
               grossAmountCentavos: purchaseAmountCentavos,
               discountAmountCentavos: 0,
@@ -536,6 +598,9 @@ export class PaymentFinalizationIngestionService {
             intentVersion: eff.intentVersion,
             intent: eff.intent as unknown as Prisma.InputJsonValue,
             intentHash: eff.intentHash,
+            referralId: "referralId" in eff.intent ? eff.intent.referralId : null,
+            partnerId: "partnerId" in eff.intent ? eff.intent.partnerId : null,
+            taxConfigId: "taxConfigId" in eff.intent ? eff.intent.taxConfigId : null,
             attemptCount: 0,
             nextAttemptAt: verifiedAtDate,
             completedAt: null,
@@ -636,9 +701,21 @@ export class PaymentFinalizationIngestionService {
             fastPathEligible: true,
           };
         },
-        { timeout: 25_000, maxWait: 15_000 }
+        { timeout: 25_000, maxWait: 15_000, isolationLevel: "ReadCommitted" }
       );
     } catch (error: unknown) {
+      if (error instanceof IngestionIdentityChangedError) {
+        if (identityAttempt + 1 < MAX_IDENTITY_RESOLUTION_ATTEMPTS) {
+          return this.ingestWithIdentityResolution(input, identityAttempt + 1);
+        }
+        return {
+          outcome: "INVARIANT_CONFLICT",
+          durableCommitted: false,
+          conflictCode: "IDENTITY_RESOLUTION_RETRY_EXHAUSTED",
+          conflictMessage: "Checkout identity changed repeatedly before ingestion could acquire its root lock",
+          fastPath: { attempted: false },
+        };
+      }
       // Catch PostgreSQL unique constraint violations (P2002) for providerPaymentId or checkoutSessionId
       const err = error as { code?: string; meta?: { target?: unknown }; message?: string } | null;
       if (err && typeof err === "object" && err.code === "P2002") {
