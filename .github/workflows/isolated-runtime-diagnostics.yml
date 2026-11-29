@@ -1,0 +1,134 @@
+name: Isolated Runtime Diagnostics (not release approval)
+
+on:
+  push:
+    branches: [qa/runtime-acceptance-1598799]
+
+permissions:
+  contents: read
+
+jobs:
+  messaging-synthetic:
+    name: Messaging Level L - synthetic only
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact application source and prepare dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 1598799760921fccfba14dd33b70c790dedcb7ce
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/isolated-runtime-diagnostics.yml
+          docker pull node:20-bookworm
+          image="$(docker image inspect --format '{{.Id}}' node:20-bookworm)"
+          echo "Node image: $image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"
+          echo "CI_NODE_IMAGE=$image" >> "$GITHUB_ENV"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src" -w /src "$image" \
+            npm ci --ignore-scripts --no-audit --no-fund
+          git diff --exit-code
+      - name: Execute original messaging runner in network-disabled read-only container
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$(mktemp -d "$RUNNER_TEMP/gsx-messaging.XXXXXX")"
+          set +e
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            --mount "type=bind,source=$evidence,target=/evidence" -w /src "$CI_NODE_IMAGE" \
+            sh -ec 'node --version; git rev-parse HEAD; node -e "const fs=require(\"node:fs\");let denied=false;try{const f=fs.openSync(\"src/scripts/test-messaging-reply-isolation.mjs\",\"r+\");fs.closeSync(f)}catch(e){if(e.code!==\"EROFS\"&&e.code!==\"EACCES\")throw e;denied=true}if(!denied)throw Error(\"source writable\");fs.writeFileSync(\"/evidence/preflight.txt\",\"write verified\",{flag:\"wx\"})"; node src/scripts/test-messaging-reply-isolation.mjs --phase fixed --evidence-dir /evidence'
+          status=$?
+          set -e
+          python3 - "$evidence/fixed-messaging-results.json" "$status" <<'PY'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          if not p.is_file():
+              raise SystemExit("BLOCKED: no synthetic evidence produced")
+          data = json.loads(p.read_text())
+          s = data["summary"]
+          print(json.dumps(s, indent=2))
+          for case in data["cases"]:
+              print(case["id"], case["result"], case["assertions"])
+          for variant in data["variants"]:
+              for assertion in variant["assertions"]:
+                  if assertion["result"] == "FAIL":
+                      print("FAIL:", variant["id"], variant["variant"], assertion["invariant"])
+          if int(sys.argv[2]) or s["cases"] != 27 or s["casePass"] != 27 or s["failedAssertions"]:
+              raise SystemExit("Synthetic acceptance failed or incomplete")
+          PY
+      - name: Explicit limitations
+        if: always()
+        run: |
+          echo "Level L only; not real PostgreSQL, HTTP/browser, or financial acceptance."
+          echo "Payment runners BLOCKED: reviewed historical baseline fixtures are absent."
+
+  schema-smoke:
+    name: Disposable PostgreSQL migration smoke only
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Replay checked-in migrations into an isolated empty PostgreSQL cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 1598799760921fccfba14dd33b70c790dedcb7ce
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/isolated-runtime-diagnostics.yml
+          docker pull postgres:17-bookworm
+          image="$(docker image inspect --format '{{.Id}}' postgres:17-bookworm)"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"
+          name="gsx-schema-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker run --rm -d --network none --name "$name" \
+            -e POSTGRES_PASSWORD=synthetic-ci-only-not-a-real-secret \
+            -e POSTGRES_DB=govstudyx_ci "$image"
+          trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$name")" = none
+          for i in $(seq 1 45); do
+            if docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d govstudyx_ci; then break; fi
+            sleep 1
+          done
+          docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d govstudyx_ci
+          test "$(docker exec "$name" psql -X -U postgres -d govstudyx_ci -Atc 'SELECT current_database()')" = govstudyx_ci
+          docker exec "$name" psql -X -U postgres -d govstudyx_ci -c 'SELECT version()'
+          while IFS= read -r migration; do
+            sha256sum "$migration"
+            docker exec -i "$name" psql -X -v ON_ERROR_STOP=1 -U postgres -d govstudyx_ci < "$migration"
+          done < <(find prisma/migrations -mindepth 2 -maxdepth 2 -name migration.sql | LC_ALL=C sort)
+          docker exec -i "$name" psql -X -v ON_ERROR_STOP=1 -U postgres -d govstudyx_ci <<'SQL'
+          DO $$
+          BEGIN
+            IF to_regclass('public."DirectMessageSendReceipt"') IS NULL THEN
+              RAISE EXCEPTION 'receipt table missing';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+              WHERE i.indrelid = 'public."DirectMessageSendReceipt"'::regclass
+                AND c.relname = 'DirectMessageSendReceipt_scope_key'
+                AND i.indisunique AND i.indisvalid
+            ) THEN RAISE EXCEPTION 'valid unique receipt scope index missing'; END IF;
+            IF (SELECT count(*) FROM pg_constraint
+                WHERE conrelid = 'public."DirectMessageSendReceipt"'::regclass
+                AND contype = 'f' AND confdeltype = 'c') <> 2
+            THEN RAISE EXCEPTION 'receipt parent cascades mismatch'; END IF;
+            IF EXISTS (SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'public."DirectMessageSendReceipt"'::regclass
+              AND contype = 'f' AND confrelid = 'public."DirectMessage"'::regclass)
+            THEN RAISE EXCEPTION 'message deletion must not remove receipt'; END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'public."DirectMessage"'::regclass
+              AND conname = 'DirectMessage_replyToId_fkey' AND confdeltype = 'n')
+            THEN RAISE EXCEPTION 'reply SetNull constraint missing'; END IF;
+          END $$;
+          SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'DirectMessageSendReceipt' ORDER BY indexname;
+          SQL
+          echo "Migration SQL/catalog smoke passed. No real application or concurrency tests executed."
